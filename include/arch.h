@@ -16,7 +16,7 @@ Arch *arch_new(int size, const int *neurons);
 void arch_free(Arch *a);
 void arch_init_random(Arch *a);
 Tensor *arch_forward(Arch *a);
-// Перед вызовом grad[size-1] должен содержать dL/dy (см. loss_MSE_grad)
+
 void arch_backward(Arch *a);
 void arch_step(Arch *a, float alpha, int batch);
 
