@@ -1,13 +1,12 @@
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 
 #include "layers.h"
 #include "tensor.h"
 
-
 //
-// Linear layer
+// Linear
 //
 Linear *linear_new(int in, int out) {
   Linear *l = calloc(1, sizeof(Linear));
@@ -25,7 +24,6 @@ Linear *linear_new(int in, int out) {
     linear_free(l);
     return NULL;
   }
-
   tensor_zero(l->dw);
   tensor_zero(l->db);
   return l;
@@ -33,73 +31,81 @@ Linear *linear_new(int in, int out) {
 
 void linear_free(Linear *l) {
   if (!l) return;
-  if (l->weight) tensor_free(l->weight);
-  if (l->bias)   tensor_free(l->bias);
-  if (l->dw)     tensor_free(l->dw);
-  if (l->db)     tensor_free(l->db);
+  tensor_free(l->weight);
+  tensor_free(l->bias);
+  tensor_free(l->dw);
+  tensor_free(l->db);
   free(l->x);
   free(l);
 }
 
-void linear_forward(Linear *self, const Tensor *x, Tensor *y) {
-  int in = self->in_features;
-  int out = self->out_features;
-
-  memcpy(self->x, x->data, in * sizeof(float));
+void linear_forward(Linear *l, const Tensor *x, Tensor *y) {
+  int in = l->in_features, out = l->out_features;
+  memcpy(l->x, x->data, in * sizeof(float));
 
   for (int i = 0; i < out; i++) {
-    float s = self->bias->data[i];
-    for (int j = 0; j < in; j++) {
-      s += self->weight->data[i * in + j] * x->data[j];
-    }
+    float s = l->bias->data[i];
+    const float *w = &l->weight->data[i * in];
+    for (int j = 0; j < in; j++)
+      s += w[j] * x->data[j];
     y->data[i] = s;
   }
 }
 
-void linear_grad(Linear *self, const Tensor *dy, Tensor *dx) {
-  int in = self->in_features;
-  int out = self->out_features;
+void linear_backward(Linear *l, const Tensor *dy, Tensor *dx) {
+  int in = l->in_features, out = l->out_features;
 
-  for (int j = 0; j < in; j++)
-    dx->data[j] = 0;
+  if (dx)
+    for (int j = 0; j < in; j++) dx->data[j] = 0;
 
   for (int i = 0; i < out; i++) {
     float g = dy->data[i];
-    self->db->data[i] += g;
+    l->db->data[i] += g;
     for (int j = 0; j < in; j++) {
-      self->dw->data[i * in + j] += g * self->x[j];
-      dx->data[j] += self->weight->data[i * in + j] * g;
+      l->dw->data[i * in + j] += g * l->x[j];
+      if (dx) dx->data[j] += l->weight->data[i * in + j] * g;
     }
   }
 }
 
-
+void linear_step(Linear *l, float alpha, int batch) {
+  for (int i = 0; i < l->weight->size; i++) {
+    l->weight->data[i] -= alpha * l->dw->data[i] / batch;
+    l->dw->data[i] = 0;
+  }
+  for (int i = 0; i < l->bias->size; i++) {
+    l->bias->data[i] -= alpha * l->db->data[i] / batch;
+    l->db->data[i] = 0;
+  }
+}
 
 //
-// Conv2D Layer
+// Conv2D
 //
-Conv2D *conv2d_new(int in_ch, int out_ch, int filter_size,
-                   int stride, int padding, int in_h, int in_w) {
+Conv2D *conv2d_new(int in_ch, int out_ch, int filter_size, int stride, int padding,
+                   int in_h, int in_w) {
   Conv2D *l = calloc(1, sizeof(Conv2D));
   if (!l) return NULL;
 
-  l->in_ch       = in_ch;
-  l->out_ch      = out_ch;
+  l->in_ch = in_ch;
+  l->out_ch = out_ch;
   l->filter_size = filter_size;
-  l->stride      = stride;
-  l->padding     = padding;
+  l->stride = stride;
+  l->padding = padding;
+  l->in_h = in_h;
+  l->in_w = in_w;
 
-  l->weight = tensor_new(4, (int[]){out_ch, in_ch, filter_size, filter_size});
+  int ws[] = {out_ch, in_ch, filter_size, filter_size};
+  l->weight = tensor_new(4, ws);
   l->bias   = tensor_new(1, (int[]){out_ch});
-  l->dw     = tensor_new(4, (int[]){out_ch, in_ch, filter_size, filter_size});
+  l->dw     = tensor_new(4, ws);
   l->db     = tensor_new(1, (int[]){out_ch});
-  l->x      = malloc(in_ch * in_h * in_w * sizeof(float));
+  l->x      = malloc(sizeof(float) * in_ch * in_h * in_w);
 
   if (!l->weight || !l->bias || !l->dw || !l->db || !l->x) {
     conv2d_free(l);
     return NULL;
   }
-
   tensor_zero(l->dw);
   tensor_zero(l->db);
   return l;
@@ -107,146 +113,173 @@ Conv2D *conv2d_new(int in_ch, int out_ch, int filter_size,
 
 void conv2d_free(Conv2D *l) {
   if (!l) return;
-  if (l->weight) tensor_free(l->weight);
-  if (l->bias)   tensor_free(l->bias);
-  if (l->dw)     tensor_free(l->dw);
-  if (l->db)     tensor_free(l->db);
+  tensor_free(l->weight);
+  tensor_free(l->bias);
+  tensor_free(l->dw);
+  tensor_free(l->db);
   free(l->x);
   free(l);
 }
 
-void conv2d_forward(Conv2D *l, Tensor *in_tens, Tensor *out_tens) {
-  int H = in_tens->shape[1];
-  int W = in_tens->shape[2];
-  int out_h = (H + 2 * l->padding - l->filter_size) / l->stride + 1;
-  int out_w = (W + 2 * l->padding - l->filter_size) / l->stride + 1;
+void conv2d_forward(Conv2D *l, const Tensor *in, Tensor *out) {
+  int H = l->in_h, W = l->in_w;
+  int K = l->filter_size;
+  int out_h = (H + 2 * l->padding - K) / l->stride + 1;
+  int out_w = (W + 2 * l->padding - K) / l->stride + 1;
 
-  l->in_h = H;
-  l->in_w = W;
-  memcpy(l->x, in_tens->data, sizeof(float) * l->in_ch * H * W);
+  memcpy(l->x, in->data, sizeof(float) * l->in_ch * H * W);
 
-  for (int out_ch = 0; out_ch < l->out_ch; out_ch++) {
-    for (int out_y = 0; out_y < out_h; out_y++) {
-      for (int out_x = 0; out_x < out_w; out_x++) {
-        float sum = l->bias->data[out_ch];
-        for (int in_ch = 0; in_ch < l->in_ch; in_ch++) {
-          for (int ky = 0; ky < l->filter_size; ky++) {
-            for (int kx = 0; kx < l->filter_size; kx++) {
-              int in_y = out_y * l->stride + ky - l->padding;
-              int in_x = out_x * l->stride + kx - l->padding;
-
-              if (in_y < 0 || in_y >= H || in_x < 0 || in_x >= W) continue;
-
-              float w = l->weight->data[((out_ch * l->in_ch + in_ch) * l->filter_size + ky) * l->filter_size + kx];
-              float x = in_tens->data[(in_ch * H + in_y) * W + in_x];
-              sum += w * x;
+  for (int oc = 0; oc < l->out_ch; oc++)
+    for (int oy = 0; oy < out_h; oy++)
+      for (int ox = 0; ox < out_w; ox++) {
+        float sum = l->bias->data[oc];
+        for (int ic = 0; ic < l->in_ch; ic++)
+          for (int ky = 0; ky < K; ky++) {
+            int iy = oy * l->stride + ky - l->padding;
+            if (iy < 0 || iy >= H) continue;
+            for (int kx = 0; kx < K; kx++) {
+              int ix = ox * l->stride + kx - l->padding;
+              if (ix < 0 || ix >= W) continue;
+              sum += l->weight->data[((oc * l->in_ch + ic) * K + ky) * K + kx] *
+                     l->x[(ic * H + iy) * W + ix];
             }
           }
-        }
-        out_tens->data[(out_ch * out_h + out_y) * out_w + out_x] = sum;
+        out->data[(oc * out_h + oy) * out_w + ox] = sum;
       }
-    }
-  }
 }
 
-void conv2d_backward(Conv2D *l, Tensor *dout_tens, Tensor *dx_tens) {
-  int H = l->in_h;
-  int W = l->in_w;
-  int out_h = dout_tens->shape[1];
-  int out_w = dout_tens->shape[2];
+void conv2d_backward(Conv2D *l, const Tensor *dout, Tensor *dx) {
+  int H = l->in_h, W = l->in_w;
+  int K = l->filter_size;
+  int out_h = dout->shape[1], out_w = dout->shape[2];
 
-  memset(dx_tens->data, 0, sizeof(float) * l->in_ch * H * W);
+  if (dx) memset(dx->data, 0, sizeof(float) * l->in_ch * H * W);
 
-  for (int out_ch = 0; out_ch < l->out_ch; out_ch++) {
-    for (int out_y = 0; out_y < out_h; out_y++) {
-      for (int out_x = 0; out_x < out_w; out_x++) {
-        float g = dout_tens->data[(out_ch * out_h + out_y) * out_w + out_x];
+  for (int oc = 0; oc < l->out_ch; oc++)
+    for (int oy = 0; oy < out_h; oy++)
+      for (int ox = 0; ox < out_w; ox++) {
+        float g = dout->data[(oc * out_h + oy) * out_w + ox];
+        l->db->data[oc] += g;
 
-        l->db->data[out_ch] += g;
-
-        for (int in_ch = 0; in_ch < l->in_ch; in_ch++) {
-          for (int ky = 0; ky < l->filter_size; ky++) {
-            for (int kx = 0; kx < l->filter_size; kx++) {
-              int in_y = out_y * l->stride + ky - l->padding;
-              int in_x = out_x * l->stride + kx - l->padding;
-
-              if (in_y < 0 || in_y >= H || in_x < 0 || in_x >= W) continue;
-
-              int wi = ((out_ch * l->in_ch + in_ch) * l->filter_size + ky) * l->filter_size + kx;
-              int xi = (in_ch * H + in_y) * W + in_x;
-
-              l->dw->data[wi]   += g * l->x[xi];
-              dx_tens->data[xi] += g * l->weight->data[wi];
+        for (int ic = 0; ic < l->in_ch; ic++)
+          for (int ky = 0; ky < K; ky++) {
+            int iy = oy * l->stride + ky - l->padding;
+            if (iy < 0 || iy >= H) continue;
+            for (int kx = 0; kx < K; kx++) {
+              int ix = ox * l->stride + kx - l->padding;
+              if (ix < 0 || ix >= W) continue;
+              int wi = ((oc * l->in_ch + ic) * K + ky) * K + kx;
+              int xi = (ic * H + iy) * W + ix;
+              l->dw->data[wi] += g * l->x[xi];
+              if (dx) dx->data[xi] += g * l->weight->data[wi];
             }
           }
-        }
       }
-    }
-  }
 }
 
-
+void conv2d_step(Conv2D *l, float alpha, int batch) {
+  for (int i = 0; i < l->weight->size; i++) {
+    l->weight->data[i] -= alpha * l->dw->data[i] / batch;
+    l->dw->data[i] = 0;
+  }
+  for (int i = 0; i < l->bias->size; i++) {
+    l->bias->data[i] -= alpha * l->db->data[i] / batch;
+    l->db->data[i] = 0;
+  }
+}
 
 //
-// Activation Layers
+// Average pooling
 //
-void ReLU(Tensor *tensor) {
-  int size = tensor->size;
+Pool2D *pool_new(int size, int stride, int ch, int in_h, int in_w) {
+  Pool2D *p = calloc(1, sizeof(Pool2D));
+  if (!p) return NULL;
+  p->size = size;
+  p->stride = stride;
+  p->ch = ch;
+  p->in_h = in_h;
+  p->in_w = in_w;
+  return p;
+}
 
-  for (int i = 0; i < size; i++) {
-    tensor->data[i] = tensor->data[i] > 0 ? tensor->data[i] : 0;
+void pool_free(Pool2D *p) { free(p); }
+
+void pool_forward(Pool2D *p, const Tensor *in, Tensor *out) {
+  int H = p->in_h, W = p->in_w, K = p->size;
+  int out_h = (H - K) / p->stride + 1;
+  int out_w = (W - K) / p->stride + 1;
+  float inv = 1.0f / (K * K);
+
+  for (int c = 0; c < p->ch; c++)
+    for (int oy = 0; oy < out_h; oy++)
+      for (int ox = 0; ox < out_w; ox++) {
+        float s = 0;
+        for (int ky = 0; ky < K; ky++)
+          for (int kx = 0; kx < K; kx++)
+            s += in->data[(c * H + oy * p->stride + ky) * W + ox * p->stride + kx];
+        out->data[(c * out_h + oy) * out_w + ox] = s * inv;
+      }
+}
+
+void pool_backward(Pool2D *p, const Tensor *dout, Tensor *dx) {
+  if (!dx) return;
+  int H = p->in_h, W = p->in_w, K = p->size;
+  int out_h = dout->shape[1], out_w = dout->shape[2];
+  float inv = 1.0f / (K * K);
+
+  memset(dx->data, 0, sizeof(float) * p->ch * H * W);
+  for (int c = 0; c < p->ch; c++)
+    for (int oy = 0; oy < out_h; oy++)
+      for (int ox = 0; ox < out_w; ox++) {
+        float g = dout->data[(c * out_h + oy) * out_w + ox] * inv;
+        for (int ky = 0; ky < K; ky++)
+          for (int kx = 0; kx < K; kx++)
+            dx->data[(c * H + oy * p->stride + ky) * W + ox * p->stride + kx] += g;
+      }
+}
+
+//
+// Activations
+//
+void ReLU(Tensor *t) {
+  for (int i = 0; i < t->size; i++)
+    t->data[i] = t->data[i] > 0 ? t->data[i] : 0;
+}
+
+void Sigmoid(Tensor *t) {
+  for (int i = 0; i < t->size; i++)
+    t->data[i] = 1.0f / (1.0f + expf(-t->data[i]));
+}
+
+void Tanh(Tensor *t) {
+  for (int i = 0; i < t->size; i++)
+    t->data[i] = tanhf(t->data[i]);
+}
+
+void LeakyReLU(Tensor *t, float alpha) {
+  for (int i = 0; i < t->size; i++) {
+    float x = t->data[i];
+    t->data[i] = x > 0 ? x : alpha * x;
   }
 }
 
-void Sigmoid(Tensor *tensor) {
-  int size = tensor->size;
-
-  for (int i = 0; i < size; i++) {
-    tensor->data[i] = 1 / (1 + expf(-tensor->data[i]));
+void GELU(Tensor *t) {
+  for (int i = 0; i < t->size; i++) {
+    float x = t->data[i];
+    t->data[i] = 0.5f * x * (1.0f + erff(x * 0.70710678f));
   }
 }
 
-void Tanh(Tensor *tensor) {
-  int size = tensor->size;
-
-  for (int i = 0; i < size; i++) {
-    tensor->data[i] = tanhf(tensor->data[i]);
-  }
-}
-
-void LeakyReLU(Tensor *tensor, float alpha) {
-  int size = tensor->size;
-
-  for (int i = 0; i < size; i++) {
-    float x = tensor->data[i];
-    tensor->data[i] = x > 0 ? x : alpha * x;
-  }
-}
-
-void GELU(Tensor *tensor) {
-  int size = tensor->size;
-
-  for (int i = 0; i < size; i++) {
-    float x = tensor->data[i];
-    tensor->data[i] = 0.5f * x * (1.0f + erff(x * 0.70710678f));
-  }
-}
-
-void Softmax(Tensor *tensor) {
-  int size = tensor->size;
-
-  float max = tensor->data[0];
-  for (int i = 1; i < size; i++) {
-    if (tensor->data[i] > max) max = tensor->data[i];
-  }
+void Softmax(Tensor *t) {
+  float max = t->data[0];
+  for (int i = 1; i < t->size; i++)
+    if (t->data[i] > max) max = t->data[i];
 
   float sum = 0.0f;
-  for (int i = 0; i < size; i++) {
-    tensor->data[i] = expf(tensor->data[i] - max);
-    sum += tensor->data[i];
+  for (int i = 0; i < t->size; i++) {
+    t->data[i] = expf(t->data[i] - max);
+    sum += t->data[i];
   }
-
-  for (int i = 0; i < size; i++) {
-    tensor->data[i] /= sum;
-  }
+  for (int i = 0; i < t->size; i++)
+    t->data[i] /= sum;
 }
