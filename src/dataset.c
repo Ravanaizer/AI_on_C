@@ -6,7 +6,7 @@
 
 #define MAX_LINE_LENGTH 8192
 
-int load_mnist(MnistSample *dataset, const char *filename, int max_samples) {
+int load_mnist(DataSample *dataset, const char *filename, int max_samples) {
   FILE *file = fopen(filename, "r");
   if (!file) {
     perror(filename);
@@ -24,7 +24,7 @@ int load_mnist(MnistSample *dataset, const char *filename, int max_samples) {
     if (ptr == endptr)
       continue;
 
-    memset(&dataset[count], 0, sizeof(MnistSample));
+    memset(&dataset[count], 0, sizeof(DataSample));
     dataset[count].label = (int)label;
 
     for (int i = 0; i < NUM_PIXELS; i++) {
@@ -39,6 +39,18 @@ int load_mnist(MnistSample *dataset, const char *filename, int max_samples) {
 
   fclose(file);
   return count;
+}
+
+int load_cifar_batch(DataSample *ds, const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) {perror(path); return -1;}
+  int n = 0, label;
+  while ((label = fgetc(f)) != EOF) {
+    if (fread(ds[n].pixels, 1, NUM_PIXELS, f) != NUM_PIXELS) break;
+    ds[n++].label = label;
+  }
+  fclose(f);
+  return n;
 }
 
 void shuffle_indices(int *idx, int n) {

@@ -15,17 +15,28 @@
 #define CLASSES 10
 #define LOG_EVERY 50  // писать строку в лог каждые N батчей
 #define QUICK_TEST 1000 // на скольких тестовых примерах считать быструю точность
+#define N_VAL 5000
 
-static float accuracy(Arch *net, const MnistSample *data, int n) {
+static const float MEAN[3] = {0.4914f, 0.4822f, 0.4465f};
+static const float STD[3]  = {0.2470f, 0.2435f, 0.2616f};
+
+static void load_input(float *dst, const DataSample *s) {
+  for (int c = 0; c < 3; c++)
+    for (int p = 0; p < 1024; p++)
+      dst[c * 1024 + p] = (s->pixels[c * 1024 + p] / 255.0f - MEAN[c]) / STD[c];
+}
+
+static float accuracy(Arch *net, const DataSample *data, const int *idx, int n) {
   int correct = 0;
   for (int i = 0; i < n; i++) {
-    memcpy(net->act[0]->data, data[i].pixels, sizeof(data[i].pixels));
+    const DataSample *s = &data[idx ? idx[i] : i];
+    load_input(net->act[0]->data, s);
     Tensor *out = arch_forward(net);
     int best = 0;
     for (int k = 1; k < CLASSES; k++)
       if (out->data[k] > out->data[best])
         best = k;
-    if (best == data[i].label)
+    if (best == s->label)
       correct++;
   }
   return (float)correct / n;
@@ -43,9 +54,9 @@ static void log_row(FILE *f, long step, int epoch, double loss, float acc) {
 }
 
 int main(int argc, char **argv) {
-  const char *train_path = argc > 1 ? argv[1] : "mnist_train.csv";
-  const char *test_path = argc > 2 ? argv[2] : "mnist_test.csv";
-  srand(42);
+  const char *train_path = argc > 1 ? argv[1] : "data_batch_1.bin";
+  const char *test_path = argc > 2 ? argv[2] : "test_test.bin";
+  srand(0);
 
   if (argc > 1 && strcmp(argv[1], "--check") == 0) {  // ./lenet --check
     Arch *t = arch_lenet5();
@@ -57,15 +68,15 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  MnistSample *train = malloc(sizeof(MnistSample) * TRAIN_MAX);
-  MnistSample *test = malloc(sizeof(MnistSample) * TEST_MAX);
+  DataSample *train = malloc(sizeof(DataSample) * TRAIN_MAX);
+  DataSample *test = malloc(sizeof(DataSample) * TEST_MAX);
   int *idx = malloc(sizeof(int) * TRAIN_MAX);
   if (!train || !test || !idx)
     return 1;
 
-  int n_train = load_mnist(train, train_path, TRAIN_MAX);
-  int n_test = load_mnist(test, test_path, TEST_MAX);
-  if (n_train <= 0 || n_test <= 0)
+  int n_train_all = load_cifar_batch(train, train_path);
+  int n_test = load_cifar_batch(test, test_path);
+  if (n_train_all <= 0 || n_test <= 0)
     return 1;
 
   Arch *net = arch_lenet5();
@@ -76,8 +87,8 @@ int main(int argc, char **argv) {
   FILE *pf = fopen("params.csv", "w");   // гиперпараметры -> MLflow params
   if (pf) {
     fprintf(pf, "key,value\nepochs,%d\nbatch,%d\nalpha,%g\nloss,cross_entropy\n"
-                "n_train,%d\nn_test,%d\nn_params,%ld\narch,LeNet-5\n",
-            EPOCHS, BATCH, (double)ALPHA, n_train, n_test, arch_num_params(net));
+                "n_train_all,%d\nn_test,%d\nn_params,%ld\narch,LeNet-5\n",
+            EPOCHS, BATCH, (double)ALPHA, n_train_all, n_test, arch_num_params(net));
     fclose(pf);
   }
 
@@ -92,13 +103,20 @@ int main(int argc, char **argv) {
   fprintf(ep, "epoch,train_loss,test_acc,train_s,eval_s,samples_per_s\n");
   fflush(ep);
 
-  for (int i = 0; i < n_train; i++)
+  for (int i = 0; i < n_train_all; i++)
     idx[i] = i;
+
+  shuffle_indices(idx, n_train_all);
+  int n_train = n_train_all - N_VAL;
+  int *val_idx = idx + n_train;
 
   Tensor *dy = net->grad[net->n];
   long step = 0;
   double win_loss = 0;
   int win_n = 0;
+
+  float best_val = -1, test_at_best = 0;
+  int best_epoch = 0;
 
   for (int epoch = 1; epoch <= EPOCHS; epoch++) {
     shuffle_indices(idx, n_train);
@@ -109,9 +127,9 @@ int main(int argc, char **argv) {
       int cnt = n_train - start < BATCH ? n_train - start : BATCH;
 
       for (int k = 0; k < cnt; k++) {
-        const MnistSample *s = &train[idx[start + k]];
+        const DataSample *s = &train[idx[start + k]];
 
-        memcpy(net->act[0]->data, s->pixels, sizeof(s->pixels));
+        load_input(net->act[0]->data, s);
         Tensor *out = arch_forward(net);
 
         double l = loss_CE_grad(out->data, s->label, dy->data, CLASSES);
@@ -126,7 +144,7 @@ int main(int argc, char **argv) {
       if (step % LOG_EVERY == 0) {
         int n_quick = n_test < QUICK_TEST ? n_test : QUICK_TEST;
         double te = now_s();
-        float qacc = accuracy(net, test, n_quick);
+        float qacc = accuracy(net, test, NULL, n_quick);
         t_eval += now_s() - te;
         log_row(log, step, epoch, win_loss / win_n, qacc);
         win_loss = 0;
@@ -135,11 +153,13 @@ int main(int argc, char **argv) {
     }
 
     double te = now_s();
-    float acc = accuracy(net, test, n_test);
+    float val_acc = accuracy(net, train, val_idx, N_VAL);
+    float acc = accuracy(net, test, NULL, n_test);
     t_eval += now_s() - te;
+    if (val_acc > best_val) { best_val = val_acc; best_epoch = epoch; test_at_best = acc; }
     double t_train = now_s() - t_epoch - t_eval;
-    printf("epoch %2d  loss %.5f  acc %.4f  train %.1fs  eval %.1fs  %.0f samples/s\n",
-           epoch, loss_sum / n_train, acc, t_train, t_eval, n_train / t_train);
+    printf("epoch %2d  loss %.5f  acc %.4f  train %.1fs  eval %.1fs  %.0f samples/s  val %.4f\n",
+           epoch, loss_sum / n_train, acc, t_train, t_eval, n_train / t_train, val_acc);
     fprintf(ep, "%d,%f,%f,%f,%f,%f\n", epoch, loss_sum / n_train, acc, t_train, t_eval,
             n_train / t_train);
     fflush(ep);
@@ -151,6 +171,7 @@ int main(int argc, char **argv) {
   }
 
   fclose(log);
+  printf("лучшая эпоха %d: val %.4f, test %.4f\n", best_epoch, best_val, test_at_best);
   fclose(ep);
   printf("\nProfile (мс на один пример):\n");
   arch_profile_print(net);

@@ -60,11 +60,11 @@ int arch_add_linear(Arch *a, int out, ActType act) {
 // LeNet-5: 1x28x28 -> conv5x5(pad2) 6x28x28 -> pool 6x14x14 -> conv5x5 16x10x10
 //          -> pool 16x5x5 -> fc120 -> fc84 -> fc10
 Arch *arch_lenet5(void) {
-  Arch *a = arch_new(3, (int[]){1, 28, 28});
+  Arch *a = arch_new(3, (int[]){3, 32, 32});
   if (!a) return NULL;
-  if (arch_add_conv(a, 6, 5, 1, 2, ACT_TANH) || arch_add_pool(a, 2) ||
-      arch_add_conv(a, 16, 5, 1, 0, ACT_TANH) || arch_add_pool(a, 2) ||
-      arch_add_linear(a, 120, ACT_TANH) || arch_add_linear(a, 84, ACT_TANH) ||
+  if (arch_add_conv(a, 6, 5, 1, 0, ACT_RELU) || arch_add_pool(a, 2) ||
+      arch_add_conv(a, 16, 5, 1, 0, ACT_RELU) || arch_add_pool(a, 2) ||
+      arch_add_linear(a, 120, ACT_RELU) || arch_add_linear(a, 84, ACT_RELU) ||
       arch_add_linear(a, 10, ACT_NONE)) {
     arch_free(a);
     return NULL;
