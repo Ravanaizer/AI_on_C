@@ -3,5 +3,9 @@
 build/
 test/
 *old*
-*mnist*
-*cifar*
+mnist/
+cifar/
+*.csv
+*.bin
+*.tar*
+*.gz*
