@@ -3,8 +3,13 @@
 обучения, профиль по слоям, артефакты (csv, stdout, исходники).
 
     pip install mlflow
-    python track.py mnist_train.csv mnist_test.csv
-    mlflow ui            # http://127.0.0.1:5000
+    python track.py [папка_с_данными]   # по умолчанию — папка, где лежит track.py
+    python track.py --build             # сначала пересобрать ./lenet из ../src
+    mlflow ui                           # http://127.0.0.1:5000
+
+Папка с данными — та, где лежат data_batch_1..5.bin и test_batch.bin; она
+передаётся ./lenet первым аргументом (программа запускается из папки запуска,
+поэтому относительные пути к данным там не работают).
 """
 import argparse
 import csv
@@ -18,6 +23,15 @@ import mlflow
 
 SRC = ["arch.c", "arch.h", "layers.c", "layers.h", "tensor.c", "tensor.h",
        "dataset.c", "dataset.h", "main.c"]
+DATA_FILES = [f"data_batch_{i}.bin" for i in range(1, 6)] + ["test_batch.bin"]
+
+
+def find_src(here, name):
+    """Исходники лежат в ../src и ../include, а не рядом с track.py."""
+    for d in (here.parent / "src", here.parent / "include", here):
+        if (d / name).exists():
+            return d / name
+    return None
 
 
 class Tail:
@@ -85,23 +99,31 @@ def log_profile(run_dir):
 
 
 def main():
+    here = Path(__file__).resolve().parent
+
     ap = argparse.ArgumentParser()
-    ap.add_argument("train", nargs="?", default="mnist_train.csv")
-    ap.add_argument("test", nargs="?", default="mnist_test.csv")
-    ap.add_argument("--binary", default="./lenet")
-    ap.add_argument("--experiment", default="lenet5-mnist")
+    ap.add_argument("data_dir", nargs="?", default=str(here),
+                    help="папка с data_batch_*.bin и test_batch.bin")
+    ap.add_argument("--binary", default=str(here / "lenet"))
+    ap.add_argument("--experiment", default="lenet5-cifar")
     ap.add_argument("--run-name", default=None)
     ap.add_argument("--tracking-uri", default=None, help="по умолчанию ./mlruns")
     ap.add_argument("--build", action="store_true", help="пересобрать перед запуском")
     args = ap.parse_args()
 
-    here = Path(__file__).resolve().parent
     if args.build:
-        subprocess.run(["gcc", "-O3", "-march=native", "-Wall", "-o", "lenet", *Path(here).glob("*.c"), "-lm"],
-                       cwd=here, check=True)
+        src = sorted((here.parent / "src").glob("*.c"))
+        subprocess.run(["gcc", "-O3", "-march=native", "-Wall",
+                        "-I", str(here.parent / "include"), *map(str, src),
+                        "-o", "lenet", "-lm"], cwd=here, check=True)
 
     binary = Path(args.binary).resolve()
-    train, test = Path(args.train).resolve(), Path(args.test).resolve()
+    data_dir = Path(args.data_dir).resolve()
+    if not binary.exists():
+        sys.exit(f"нет бинарника {binary} — запусти с --build")
+    missing = [f for f in DATA_FILES if not (data_dir / f).exists()]
+    if missing:
+        sys.exit(f"в {data_dir} нет файлов: {', '.join(missing)}")
     run_dir = here / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True)             # C-программа пишет csv в cwd, поэтому у каждого запуска своя папка
 
@@ -111,6 +133,7 @@ def main():
 
     with mlflow.start_run(run_name=args.run_name or run_dir.name):
         mlflow.set_tag("run_dir", str(run_dir))
+        mlflow.set_tag("data_dir", str(data_dir))
         try:
             rev = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=here,
                                           stderr=subprocess.DEVNULL, text=True).strip()
@@ -119,7 +142,7 @@ def main():
             pass
 
         out = open(run_dir / "stdout.log", "w")
-        proc = subprocess.Popen([str(binary), str(train), str(test)], cwd=run_dir,
+        proc = subprocess.Popen([str(binary), str(data_dir)], cwd=run_dir,
                                 stdout=out, stderr=subprocess.STDOUT)
         t0 = time.time()
         steps, epochs = Tail(run_dir / "training.csv"), Tail(run_dir / "epochs.csv")
@@ -132,8 +155,18 @@ def main():
                 params_done = True
             for r in steps.rows():
                 s = int(r["step"])
-                mlflow.log_metric("train_loss", float(r["train_loss"]), step=s)
-                mlflow.log_metric("test_acc_quick", float(r["test_acc"]), step=s)
+                for k, v in r.items():
+                    if k == "step" or v == "":
+                        continue
+                    name = "test_acc_quick" if k == "test_acc" else k
+                    mlflow.log_metric(name, float(v), step=s)
+            for r in epochs.rows():
+                e = int(r["epoch"])
+                for k, v in r.items():
+                    if k != "epoch":
+                        mlflow.log_metric(f"epoch/{k}", float(v), step=e)
+                print(f"[mlflow] epoch {e}: loss {float(r['train_loss']):.4f} "
+                      f"acc {float(r['test_acc']):.4f} val {float(r.get('val_acc', 'nan')):.4f}")
             for r in epochs.rows():
                 e = int(r["epoch"])
                 for k in ("train_loss", "test_acc", "train_s", "eval_s", "samples_per_s"):
@@ -152,14 +185,22 @@ def main():
         drain()
         mlflow.log_metric("wall_time_s", time.time() - t0)
         mlflow.log_metric("exit_code", proc.returncode)
+        mlflow.set_tag("status", "ok" if proc.returncode == 0 else "failed")
 
         log_profile(run_dir)
         for f in ("training.csv", "epochs.csv", "params.csv", "profile.csv", "profile.png", "stdout.log"):
             if (run_dir / f).exists():
                 mlflow.log_artifact(str(run_dir / f))
         for f in SRC:                        # какой код дал этот результат
-            if (here / f).exists():
-                mlflow.log_artifact(str(here / f), artifact_path="src")
+            p = find_src(here, f)
+            if p:
+                mlflow.log_artifact(str(p), artifact_path="src")
+
+        if proc.returncode != 0:             # вывод программы иначе виден только в stdout.log
+            print(f"\n[lenet] завершился с кодом {proc.returncode}, конец stdout.log:")
+            lines = (run_dir / "stdout.log").read_text(errors="replace").splitlines(True)
+            print("".join(lines[-20:]))
+            sys.exit(proc.returncode)        # внутри with: запуск получит статус FAILED
 
     sys.exit(proc.returncode)
 
