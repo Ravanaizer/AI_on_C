@@ -62,9 +62,9 @@ int arch_add_linear(Arch *a, int out, ActType act) {
 Arch *arch_lenet5(void) {
   Arch *a = arch_new(3, (int[]){3, 32, 32});
   if (!a) return NULL;
-  if (arch_add_conv(a, 6, 5, 1, 0, ACT_RELU) || arch_add_pool(a, 2) ||
-      arch_add_conv(a, 16, 5, 1, 0, ACT_RELU) || arch_add_pool(a, 2) ||
-      arch_add_linear(a, 120, ACT_RELU) || arch_add_linear(a, 84, ACT_RELU) ||
+  if (arch_add_conv(a, 6, 5, 1, 0, ACT_SIGMOID) || arch_add_pool(a, 2) ||
+      arch_add_conv(a, 16, 5, 1, 0, ACT_SIGMOID) || arch_add_pool(a, 2) ||
+      arch_add_linear(a, 120, ACT_SIGMOID) || arch_add_linear(a, 84, ACT_SIGMOID) ||
       arch_add_linear(a, 10, ACT_NONE)) {
     arch_free(a);
     return NULL;

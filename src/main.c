@@ -7,6 +7,7 @@
 #include "arch.h"
 #include "dataset.h"
 
+#define SEED 666
 #define TRAIN_MAX 60000
 #define TEST_MAX 10000
 #define EPOCHS 10
@@ -16,6 +17,11 @@
 #define LOG_EVERY 50  // писать строку в лог каждые N батчей
 #define QUICK_TEST 1000 // на скольких тестовых примерах считать быструю точность
 #define N_VAL 5000
+
+#ifndef DATASET_DIR
+#define DATASET_DIR "./"
+#endif
+
 
 static const float MEAN[3] = {0.4914f, 0.4822f, 0.4465f};
 static const float STD[3]  = {0.2470f, 0.2435f, 0.2616f};
@@ -54,9 +60,10 @@ static void log_row(FILE *f, long step, int epoch, double loss, float acc) {
 }
 
 int main(int argc, char **argv) {
-  const char *train_path = argc > 1 ? argv[1] : "data_batch_1.bin";
-  const char *test_path = argc > 2 ? argv[2] : "test_test.bin";
-  srand(0);
+  const char *cifar_dir = argc > 1 ? argv[1] : DATASET_DIR;
+  char test_path[512];
+  snprintf(test_path, sizeof test_path, "%s/test_batch.bin", cifar_dir);
+  srand(SEED);
 
   if (argc > 1 && strcmp(argv[1], "--check") == 0) {  // ./lenet --check
     Arch *t = arch_lenet5();
@@ -71,17 +78,26 @@ int main(int argc, char **argv) {
   DataSample *train = malloc(sizeof(DataSample) * TRAIN_MAX);
   DataSample *test = malloc(sizeof(DataSample) * TEST_MAX);
   int *idx = malloc(sizeof(int) * TRAIN_MAX);
-  if (!train || !test || !idx)
-    return 1;
+  if (!train || !test || !idx) {fprintf(stderr, "Idices error: idx, train, test"); return 1;}
 
-  int n_train_all = load_cifar_batch(train, train_path);
+  int n_train_all = 0;
+  for (int b = 1; b <= 5; b++) {
+    char p[512];
+    snprintf(p, sizeof p, "%s/data_batch_%d.bin", cifar_dir, b);
+    int n = load_cifar_batch(train + n_train_all, p);
+    if (n <= 0) { fprintf(stderr, "Read file error: %s\n", p); return 1; }
+    n_train_all += n;
+  }
   int n_test = load_cifar_batch(test, test_path);
-  if (n_train_all <= 0 || n_test <= 0)
+  // fprintf(stderr, "train=%d test=%d\n", n_train_all, n_test);
+  if (n_train_all <= 0 || n_test <= 0) {
+    fprintf(stderr, "Data not load: train=%d test=%d\n", n_train_all, n_test);
     return 1;
+  }
 
   Arch *net = arch_lenet5();
-  if (!net)
-    return 1;
+  // fprintf(stderr, "net=%p\n", (void *)net);
+  if (!net) { fprintf(stderr, "arch_lenet5 return NULL\n"); return 1; }
   arch_init_random(net);
 
   FILE *pf = fopen("params.csv", "w");   // гиперпараметры -> MLflow params
@@ -100,7 +116,7 @@ int main(int argc, char **argv) {
   FILE *ep = fopen("epochs.csv", "w");
   if (!ep)
     return 1;
-  fprintf(ep, "epoch,train_loss,test_acc,train_s,eval_s,samples_per_s\n");
+  fprintf(ep, "epoch,train_loss,test_acc,val_acc,train_s,eval_s,samples_per_s\n");
   fflush(ep);
 
   for (int i = 0; i < n_train_all; i++)
@@ -160,8 +176,8 @@ int main(int argc, char **argv) {
     double t_train = now_s() - t_epoch - t_eval;
     printf("epoch %2d  loss %.5f  acc %.4f  train %.1fs  eval %.1fs  %.0f samples/s  val %.4f\n",
            epoch, loss_sum / n_train, acc, t_train, t_eval, n_train / t_train, val_acc);
-    fprintf(ep, "%d,%f,%f,%f,%f,%f\n", epoch, loss_sum / n_train, acc, t_train, t_eval,
-            n_train / t_train);
+    fprintf(ep, "%d,%f,%f,%f,%f,%f,%f\n", epoch, loss_sum / n_train, acc, val_acc,
+            t_train, t_eval, n_train / t_train);
     fflush(ep);
     if (win_n > 0) {
       log_row(log, step, epoch, win_loss / win_n, acc);
@@ -171,9 +187,9 @@ int main(int argc, char **argv) {
   }
 
   fclose(log);
-  printf("лучшая эпоха %d: val %.4f, test %.4f\n", best_epoch, best_val, test_at_best);
+  printf("best epoch %d: val %.4f, test %.4f\n", best_epoch, best_val, test_at_best);
   fclose(ep);
-  printf("\nProfile (мс на один пример):\n");
+  printf("\nProfile (ms per try):\n");
   arch_profile_print(net);
   arch_profile_write(net, "profile.csv");
   arch_free(net);
