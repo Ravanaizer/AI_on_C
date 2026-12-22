@@ -33,5 +33,6 @@ WordsVec *new_wordsvec(const AG_News *ds, int min_count, int dim);
 int wordsvec_find(const WordsVec *w, const char *word);
 int wordsvec_encode(const WordsVec *w, AG_News *ds);
 void wordsvec_free(WordsVec *w);
+int wordsvec_learn(WordsVec *w, const AG_News *ds, int epochs, const char *filename);
 
 #endif

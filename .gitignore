@@ -4,3 +4,4 @@ build/
 test/
 *old*
 *mnist
+*test*

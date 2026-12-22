@@ -1,11 +1,12 @@
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "embed.h"
 
-#define AG_LINE 16384
+#define AG_LINE 16384 // длиннее строки в AG News не бывает
 
 static char *copy_str(const char *s) {
   size_t n = strlen(s) + 1;
@@ -14,6 +15,8 @@ static char *copy_str(const char *s) {
     memcpy(p, s, n);
   return p;
 }
+
+/* ---------- датасет ---------- */
 
 int ag_push_back(AG_News *ds, int label, const char *text) {
   if (ds->size == ds->capacity) {
@@ -67,13 +70,13 @@ AG_News *new_dataset(const char *filename) {
   static char line[AG_LINE];
   while (fgets(line, sizeof line, fp)) {
     const char *p = line;
-    while (*p && !isdigit((unsigned char)*p))
+    while (*p && !isdigit((unsigned char)*p)) // пропускаем кавычку
       p++;
     if (!*p)
       continue;
     int label = *p - '1';
     const char *comma = strchr(p, ',');
-    if (!comma || label < 0 || label > 3)
+    if (!comma || label < 0 || label > 3) // заголовок или мусор
       continue;
     if (ag_push_back(ds, label, comma + 1)) {
       ag_free(ds);
@@ -84,6 +87,8 @@ AG_News *new_dataset(const char *filename) {
   fclose(fp);
   return ds;
 }
+
+/* ---------- токенизация ---------- */
 
 // Достаёт следующее слово (только латинские буквы, в нижнем регистре) в buf.
 // Возвращает указатель на место сразу после слова или NULL, если слов больше нет.
@@ -102,7 +107,7 @@ static const char *next_word(const char *p, char *buf) {
   return p;
 }
 
-static unsigned hash_str(const char *s) {
+static unsigned hash_str(const char *s) { // FNV-1a
   unsigned h = 2166136261u;
   while (*s) {
     h ^= (unsigned char)*s++;
@@ -111,6 +116,8 @@ static unsigned hash_str(const char *s) {
   return h;
 }
 
+/* ---------- счётчик слов (временный) ---------- */
+
 typedef struct {
   char w[MAX_WORD];
   int count;
@@ -118,7 +125,7 @@ typedef struct {
 
 typedef struct {
   Entry *e;
-  size_t cap;
+  size_t cap; // степень двойки
   size_t used;
 } Counter;
 
@@ -160,8 +167,10 @@ static int by_count_desc(const void *a, const void *b) {
   const Entry *y = *(const Entry *const *)b;
   if (x->count != y->count)
     return y->count - x->count;
-  return strcmp(x->w, y->w);
+  return strcmp(x->w, y->w); // при равенстве - по алфавиту, чтобы порядок был стабильным
 }
+
+/* ---------- словарь ---------- */
 
 void wordsvec_free(WordsVec *w) {
   if (!w)
@@ -192,6 +201,7 @@ WordsVec *new_wordsvec(const AG_News *ds, int min_count, int dim) {
   Entry **keep = NULL;
   WordsVec *w = NULL;
 
+  // 1. считаем, сколько раз встретилось каждое слово
   c.cap = 1 << 16;
   c.e = calloc(c.cap, sizeof(Entry));
   if (!c.e)
@@ -203,6 +213,7 @@ WordsVec *new_wordsvec(const AG_News *ds, int min_count, int dim) {
       if (counter_add(&c, buf))
         goto fail;
 
+  // 2. оставляем частые слова и сортируем: id 0 = самое частое
   keep = malloc((c.used ? c.used : 1) * sizeof(Entry *));
   if (!keep)
     goto fail;
@@ -212,6 +223,7 @@ WordsVec *new_wordsvec(const AG_News *ds, int min_count, int dim) {
       keep[n++] = &c.e[i];
   qsort(keep, n, sizeof(Entry *), by_count_desc);
 
+  // 3. собираем WordsVec
   w = calloc(1, sizeof(WordsVec));
   if (!w)
     goto fail;
@@ -221,7 +233,7 @@ WordsVec *new_wordsvec(const AG_News *ds, int min_count, int dim) {
   w->words = calloc(m, sizeof(char *));
   w->count = malloc(m * sizeof(int));
   w->in = malloc(m * dim * sizeof(float));
-  w->out = calloc(m * dim, sizeof(float));
+  w->out = calloc(m * dim, sizeof(float)); // нули
   w->table_size = 16;
   while (w->table_size < 2 * m)
     w->table_size *= 2;
@@ -243,6 +255,7 @@ WordsVec *new_wordsvec(const AG_News *ds, int min_count, int dim) {
     w->table[slot] = (int)id;
   }
 
+  // эмбеддинги: маленький случайный шум (смысла в них пока нет)
   for (size_t i = 0; i < n * (size_t)dim; i++)
     w->in[i] = ((float)rand() / ((float)RAND_MAX + 1.0f) - 0.5f) / dim;
 
@@ -257,6 +270,8 @@ fail:
   return NULL;
 }
 
+// Превращает каждую статью в список номеров слов (незнакомые слова пропускаются).
+// После вызова статья i = ds->ids[ds->start[i] .. ds->start[i+1]).
 int wordsvec_encode(const WordsVec *w, AG_News *ds) {
   free(ds->ids);
   free(ds->start);
@@ -286,5 +301,97 @@ int wordsvec_encode(const WordsVec *w, AG_News *ds) {
     }
   }
   ds->start[ds->size] = pos;
+  return 0;
+}
+
+/* ---------- обучение ---------- */
+
+#define W2V_WINDOW 5     // сколько слов смотрим влево и вправо
+#define W2V_NEG 5        // сколько случайных "не соседей" на каждую пару
+#define W2V_LR 0.025f    // начальный шаг обучения
+
+static float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+// Одна пара (центр, ctx). label = 1 для настоящего соседа, 0 для случайного слова.
+// Двигает строку ctx в out сразу, а поправку для центра копит в grad.
+// Возвращает ошибку этой пары.
+static float step_pair(WordsVec *w, int center, int ctx, int label, float lr,
+                       float *grad) {
+  int dim = w->dim;
+  const float *v = w->in + (size_t)center * dim;
+  float *u = w->out + (size_t)ctx * dim;
+
+  float dot = 0;
+  for (int d = 0; d < dim; d++)
+    dot += v[d] * u[d];
+  float p = sigmoidf(dot);
+  float g = (p - label) * lr;
+
+  for (int d = 0; d < dim; d++) {
+    grad[d] += g * u[d];
+    u[d] -= g * v[d];
+  }
+  float q = label ? p : 1.0f - p;
+  return -logf(q + 1e-7f);
+}
+
+// Обучает эмбеддинги (ds должен быть уже прогнан через wordsvec_encode)
+// и в конце пишет их в текстовый файл: первая строка "V dim", дальше "слово числа...".
+int wordsvec_learn(WordsVec *w, const AG_News *ds, int epochs, const char *filename) {
+  int dim = w->dim;
+  float *grad = malloc(dim * sizeof(float));
+  if (!grad)
+    return -1;
+
+  for (int ep = 0; ep < epochs; ep++) {
+    float lr = W2V_LR * (1.0f - (float)ep / epochs); // шаг линейно падает
+    double loss = 0;
+    long pairs = 0;
+
+    for (size_t art = 0; art < ds->size; art++) {
+      long a = (long)ds->start[art];
+      long len = (long)ds->start[art + 1] - a;
+
+      for (long pos = 0; pos < len; pos++) {
+        int center = ds->ids[a + pos];
+        float *v = w->in + (size_t)center * dim;
+
+        for (int k = -W2V_WINDOW; k <= W2V_WINDOW; k++) {
+          long j = pos + k;
+          if (k == 0 || j < 0 || j >= len) // не выходим за границы статьи
+            continue;
+          int ctx = ds->ids[a + j];
+
+          memset(grad, 0, dim * sizeof(float));
+          loss += step_pair(w, center, ctx, 1, lr, grad); // настоящий сосед
+          for (int n = 0; n < W2V_NEG; n++) {              // случайные слова
+            int r = rand() % (int)w->size;
+            if (r == ctx)
+              continue;
+            loss += step_pair(w, center, r, 0, lr, grad);
+          }
+          for (int d = 0; d < dim; d++) // центр двигаем после всех пар
+            v[d] -= grad[d];
+          pairs++;
+        }
+      }
+    }
+    printf("epoch %d  lr %.4f  loss %.4f\n", ep + 1, lr, pairs ? loss / pairs : 0.0);
+  }
+  free(grad);
+
+  FILE *fp = fopen(filename, "w");
+  if (!fp) {
+    perror(filename);
+    return -1;
+  }
+  fprintf(fp, "%zu %d\n", w->size, dim);
+  for (size_t i = 0; i < w->size; i++) {
+    fprintf(fp, "%s", w->words[i]);
+    for (int d = 0; d < dim; d++)
+      fprintf(fp, " %.6f", w->in[i * dim + d]);
+    fputc('\n', fp);
+  }
+  fclose(fp);
   return 0;
 }
